@@ -93,7 +93,8 @@ from tracks import (
     validate_track_sampling_config,
 )
 from track_graph import TrackGraph
-from umbilicus import thaumato_umbilicus_z_to_yx, json_umbilicus_z_to_yx
+from umbilicus import (EXTRAPOLATE, HOLD, checkpoint_umbilicus_ends,
+                       json_umbilicus_z_to_yx, thaumato_umbilicus_z_to_yx)
 from sample_spiral import (
     get_radial_normal_stretch,
     get_spiral_points,
@@ -1115,8 +1116,8 @@ class FitContext:
         self.z_direction_is_top_to_bottom = scroll.z_direction_is_top_to_bottom
         umbilicus_path = paths.umbilicus
         umbilicus_scale = float(scroll.umbilicus_coordinate_scale)
-        self.umbilicus_z_to_yx = lambda: json_umbilicus_z_to_yx(
-            umbilicus_path, coordinate_scale=umbilicus_scale)
+        self.umbilicus_z_to_yx = lambda ends=HOLD: json_umbilicus_z_to_yx(
+            umbilicus_path, coordinate_scale=umbilicus_scale, ends=ends)
 
         # Resolved input paths ('' means absent).
         self.scroll_zarr_path = paths.scroll_zarr or None
@@ -2368,13 +2369,6 @@ class FitContext:
             detail=f'{len(self.verified_patches):,} patches')
         self.patch_atlas.materialize(self.device)
 
-        # The full z series is a model input. PNG-only slice grids and raster inputs
-        # are prepared lazily at final export, and never in a resident VC3D session.
-        all_zs = np.arange(self.z_begin, self.z_end)
-        self.umbilicus_zyx = torch.from_numpy(
-            np.concatenate([all_zs[:, None], self.umbilicus(all_zs)], axis=-1).astype(np.float32)).to(self.device)
-        all_zs = torch.from_numpy(all_zs).to(self.device)
-
         # ==========================================================================
         # Model construction and resume
         # ==========================================================================
@@ -2412,6 +2406,8 @@ class FitContext:
                         'parameters outside its domain. Narrow z_begin/z_end to fit within the '
                         'checkpoint range, or train from scratch with the wider range.'
                     )
+
+        self._build_umbilicus_axis(resume_checkpoint)
 
         self.flow_field_radius = self.config['model_flow_bounds_radius']
         self.flow_min_corner_spiral_zyx = torch.tensor(
@@ -2654,7 +2650,7 @@ class FitContext:
     # Not 'device': __init__ chooses it (devices.fit_device) once for the
     # session, and the rebuild itself reads it.
     _MODEL_STAGE_ATTRIBUTES = (
-        'umbilicus_zyx',
+        'umbilicus_zyx', 'umbilicus_ends', 'umbilicus_ends_move_axis',
         'start_iteration', 'model_z_begin', 'model_z_end',
         'flow_field_radius', 'flow_min_corner_spiral_zyx',
         'flow_max_corner_spiral_zyx', 'num_training_steps',
@@ -2700,6 +2696,31 @@ class FitContext:
     # Checkpoint save/load
     # ==========================================================================
 
+    def _build_umbilicus_axis(self, resume_checkpoint):
+        """Sample the model's axis at every z of the run window.
+
+        The parameters are relative to the axis they were fitted on, so a
+        resumed model keeps its checkpoint's rule past the umbilicus ends.
+        """
+        self.umbilicus_ends = (
+            checkpoint_umbilicus_ends(resume_checkpoint)
+            if isinstance(resume_checkpoint, dict) else HOLD)
+        self.umbilicus_ends_move_axis = self._umbilicus_ends_move_axis()
+        # The full z series is a model input. PNG-only slice grids and raster inputs
+        # are prepared lazily at final export, and never in a resident VC3D session.
+        zs = np.arange(self.z_begin, self.z_end)
+        self.umbilicus_zyx = torch.from_numpy(np.concatenate(
+            [zs[:, None], self.umbilicus_z_to_yx(self.umbilicus_ends)(zs)],
+            axis=-1).astype(np.float32)).to(self.device)
+
+    def _umbilicus_ends_move_axis(self):
+        """Whether HOLD and EXTRAPOLATE give this model different axes: true
+        only when its z-range passes an end of the umbilicus."""
+        zs = np.arange(self.model_z_begin, self.model_z_end)
+        return not np.array_equal(
+            self.umbilicus_z_to_yx(HOLD)(zs),
+            self.umbilicus_z_to_yx(EXTRAPOLATE)(zs))
+
     def model_state_digest(self):
         """Content identity of the surface the resident model places.
 
@@ -2712,7 +2733,10 @@ class FitContext:
         return model_state_sha256(
             self.spiral_and_transform.state_dict(),
             getattr(self, 'frozen_epochs', None) or (),
-            getattr(self, 'z_begin', None), getattr(self, 'z_end', None))
+            getattr(self, 'z_begin', None), getattr(self, 'z_end', None),
+            umbilicus_ends=(
+                HOLD if self.umbilicus_ends == HOLD
+                and self.umbilicus_ends_move_axis else None))
 
     def _checkpoint_payload(self, completed_iterations):
         return {
@@ -2739,6 +2763,7 @@ class FitContext:
             # resume rebuilds parameter shapes from these values.
             'z_begin': self.model_z_begin,
             'z_end': self.model_z_end,
+            'umbilicus_ends': self.umbilicus_ends,
             'spiral_outward_sense': self.spiral_outward_sense,
             'z_direction_is_top_to_bottom': self.z_direction_is_top_to_bottom,
             'numpy_rng_state': np.random.get_state(),
@@ -2876,6 +2901,18 @@ class FitContext:
                 f'{checkpoint["z_direction_is_top_to_bottom"]!r}) does not '
                 f'match the scroll spec '
                 f'({self.z_direction_is_top_to_bottom!r})')
+        try:
+            checkpoint_ends = checkpoint_umbilicus_ends(checkpoint)
+        except ValueError as exc:
+            reasons.append(str(exc))
+        else:
+            if (checkpoint_ends != self.umbilicus_ends
+                    and self.umbilicus_ends_move_axis):
+                reasons.append(
+                    f'checkpoint was fitted with umbilicus_ends='
+                    f'{checkpoint_ends!r}, which gives this z-range a '
+                    f'different axis from the live {self.umbilicus_ends!r}; '
+                    'rebuild from the checkpoint to keep its axis')
         checkpoint_base_shape = checkpoint.get('base_shape_zyx')
         if checkpoint_base_shape is not None:
             if (not isinstance(checkpoint_base_shape, (list, tuple))
@@ -4345,7 +4382,7 @@ class FitContext:
                 scroll_slices_for_visualisation=scroll_slices_for_visualisation,
                 prediction_slices_for_visualisation=prediction_slices_for_visualisation,
                 quad_label_map=quad_label_map,
-                z_to_umbilicus_yx=self.umbilicus,
+                z_to_umbilicus_yx=self.umbilicus_z_to_yx(self.umbilicus_ends),
                 render_volume_scale=self.render_volume_scale,
                 voxel_size_um=self.voxel_size_um,
                 get_or_build_unattached_pcl_flat=get_or_build_unattached_pcl_flat,

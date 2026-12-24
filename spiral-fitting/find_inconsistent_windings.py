@@ -119,6 +119,7 @@ from sample_spiral import (
 )
 from spiral_helpers import point_attachments
 from tifxyz import Patch
+from umbilicus import checkpoint_umbilicus_ends
 
 
 # ---------------------------------------------------------------------------
@@ -289,7 +290,7 @@ def build_transform(checkpoint, cfg, context, model_z_begin, model_z_end):
     device = fit_device()
 
     all_zs = np.arange(model_z_begin, model_z_end)
-    umbilicus_fn = context.umbilicus_z_to_yx()
+    umbilicus_fn = context.umbilicus_z_to_yx(checkpoint_umbilicus_ends(checkpoint))
     umbilicus_zyx = torch.from_numpy(
         np.concatenate([all_zs[:, None], umbilicus_fn(all_zs)], axis=-1).astype(np.float32)
     ).to(device)

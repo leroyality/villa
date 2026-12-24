@@ -62,6 +62,8 @@ def _live_context():
         config=dict(CONFIG),
         model_z_begin=1000,
         model_z_end=2000,
+        umbilicus_ends="hold",
+        umbilicus_ends_move_axis=False,
         spiral_and_transform=SimpleNamespace(
             state_dict=lambda: dict(MODEL_STATE)),
         optimiser=SimpleNamespace(
@@ -161,6 +163,21 @@ class CheckpointPreflightTests(unittest.TestCase):
         missing = _inspect(_checkpoint(optimiser=None))
         self.assertFalse(missing.accepted)
         self.assertIn("'optimiser'", missing.message())
+
+    def test_umbilicus_ends_refuse_only_where_they_move_the_axis(self):
+        # Checkpoints from before the key extended the axis in a straight line.
+        old, new = _checkpoint(), _checkpoint(umbilicus_ends="hold")
+        inside = _live_context()
+        self.assertTrue(_inspect(old, inside).accepted)
+        past_end = _live_context()
+        past_end.umbilicus_ends_move_axis = True
+        self.assertTrue(_inspect(new, past_end).accepted)
+        self.assertIn("umbilicus_ends", _inspect(old, past_end).message())
+        past_end.umbilicus_ends = "extrapolate"
+        self.assertTrue(_inspect(old, past_end).accepted)
+        self.assertFalse(_inspect(new, past_end).accepted)
+        self.assertIn("unknown umbilicus_ends", _inspect(
+            _checkpoint(umbilicus_ends="mirror"), inside).message())
 
     def test_scroll_and_input_identity_invariants(self):
         for override, expected in (

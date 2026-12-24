@@ -237,7 +237,8 @@ Required:
   whose objects are in another volume is refused, and checkpoints record it.
 - `scroll` — the scroll's physical facts (below).
 - `umbilicus` — `path` to its control-point JSON, and optionally
-  `coordinate_scale` (its coordinates per fit-volume voxel, default 1).
+  `coordinate_scale` (its coordinates per fit-volume voxel, default 1). Past
+  the first and last control points the centre holds the end point, as in VC3D.
 
 Optional, but required when the configuration's losses read them (checked,
 all at once, before the fit starts):
@@ -744,7 +745,9 @@ python flatten_spiral_checkpoint.py \
     /path/to/output.tifxyz
 ```
 
-The checkpoint format does not embed the fixed umbilicus curve. The script
+The checkpoint format does not embed the fixed umbilicus curve, only how it
+continues past its ends (`umbilicus_ends`; checkpoints without it extended the
+last segment in a straight line, and are rebuilt that way). The script
 looks for `umbilicus.json` in the checkpoint's ancestors, in
 `$SPIRAL_DATASET`, and in the standard local s1 dataset location. For other
 layouts, pass `--umbilicus /path/to/umbilicus.json`. Use `--lasagna-dir` if
